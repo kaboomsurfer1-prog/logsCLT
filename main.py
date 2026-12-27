@@ -31,6 +31,8 @@ LOG_VOICE = os.getenv("LOG_VOICE", "true").lower() in {"1", "true", "yes", "on"}
 # Mod redus: doar intrări și ieșiri, fiecare în canalul ei, fără comenzi slash.
 # Folosit de al doilea serviciu Railway (alt server, același token): GUILD_ID = noul server.
 ONLY_JOIN_LEAVE = os.getenv("ONLY_JOIN_LEAVE", "false").lower() in {"1", "true", "yes", "on"}
+# Fără comenzi slash (al doilea serviciu cu același token: la comenzi răspunde doar cel principal)
+DISABLE_COMMANDS = ONLY_JOIN_LEAVE or os.getenv("DISABLE_COMMANDS", "false").lower() in {"1", "true", "yes", "on"}
 JOIN_LOG_CHANNEL_ID = int(os.getenv("JOIN_LOG_CHANNEL_ID") or LOG_CHANNEL_ID)
 LEAVE_LOG_CHANNEL_ID = int(os.getenv("LEAVE_LOG_CHANNEL_ID") or LOG_CHANNEL_ID)
 LOG_ONLINE_READY = os.getenv("LOG_ONLINE_READY", "true").lower() in {"1", "true", "yes", "on"}
@@ -580,6 +582,43 @@ async def audit_executor(
     return None, None
 
 
+# Discord adună ștergerile repetate (același autor + canal + moderator) într-o singură
+# înregistrare și îi crește doar contorul: reținem câte am atribuit deja din fiecare.
+delete_counts: Dict[int, int] = {}
+
+
+async def seed_delete_counts(guild: discord.Guild) -> None:
+    try:
+        async for entry in guild.audit_logs(limit=100, action=discord.AuditLogAction.message_delete):
+            delete_counts[entry.id] = int(getattr(entry.extra, "count", 1) or 1)
+    except Exception as exc:
+        logger.warning("Nu pot citi jurnalul de audit pentru mesaje șterse: %s", exc)
+
+
+async def message_delete_executor(guild: discord.Guild, author_id: Optional[int], channel_id: int) -> str:
+    """Cine a șters mesajul. Dacă autorul își șterge singur mesajul, Discord nu scrie nimic în audit."""
+    try:
+        await asyncio.sleep(1.5)
+        async for entry in guild.audit_logs(limit=20, action=discord.AuditLogAction.message_delete):
+            if getattr(getattr(entry.extra, "channel", None), "id", None) != channel_id:
+                continue
+            if author_id is not None and getattr(entry.target, "id", None) != author_id:
+                continue
+            known = delete_counts.get(entry.id)
+            if known is None and (utcnow() - entry.created_at).total_seconds() > 25:
+                delete_counts[entry.id] = int(getattr(entry.extra, "count", 1) or 1)
+                continue
+            if int(getattr(entry.extra, "count", 1) or 1) > (known or 0):
+                delete_counts[entry.id] = (known or 0) + 1
+                return user_line(entry.user)
+    except discord.Forbidden:
+        return "Necunoscut (lipsește permisiunea View Audit Log)"
+    except Exception as exc:
+        logger.warning("Audit mesaje șterse: %s", exc)
+        return "Necunoscut"
+    return "Autorul mesajului sau un bot"
+
+
 def audit_name(action_name: str) -> Optional[discord.AuditLogAction]:
     return getattr(discord.AuditLogAction, action_name, None)
 
@@ -589,7 +628,7 @@ def log_readiness(guild: discord.Guild) -> None:
     me = guild.me
     missing = [p for p in ("manage_guild", "view_audit_log") if not getattr(me.guild_permissions, p)]
     logger.info("[%s] Permisiuni server lipsă: %s", guild.name, ", ".join(missing) or "niciuna")
-    for label, cid in (("intrări", JOIN_LOG_CHANNEL_ID), ("ieșiri", LEAVE_LOG_CHANNEL_ID)):
+    for label, cid in (("intrări", JOIN_LOG_CHANNEL_ID), ("ieșiri", LEAVE_LOG_CHANNEL_ID), ("restul", LOG_CHANNEL_ID)):
         ch = guild.get_channel(cid)
         if ch is None:
             logger.warning("[%s] Canal %s: %s nu există sau nu este vizibil", guild.name, label, cid)
@@ -610,16 +649,17 @@ async def on_ready() -> None:
 
     if guild:
         await refresh_invites(guild)
-        if ONLY_JOIN_LEAVE:
+        await seed_delete_counts(guild)
+        if DISABLE_COMMANDS:
             log_readiness(guild)
-            return
+    if guild and not DISABLE_COMMANDS:
         try:
             bot.tree.copy_global_to(guild=TARGET_GUILD)
             synced = await bot.tree.sync(guild=TARGET_GUILD)
             logger.info("Comenzi slash sincronizate: %s", len(synced))
         except Exception as exc:
             logger.warning("Nu am putut sincroniza comenzile slash: %s", exc)
-    else:
+    elif not guild:
         logger.warning("Botul nu vede serverul configurat GUILD_ID=%s", GUILD_ID)
 
     if LOG_ONLINE_READY and not ready_once:
@@ -675,6 +715,7 @@ async def on_invite_delete(invite: discord.Invite) -> None:
         "🗑️ Invitație ștearsă",
         "O invitație a fost ștearsă de pe server.",
         color=color_orange(),
+        channel_id=JOIN_LOG_CHANNEL_ID,
         fields=[
             ("Cod", f"`{invite.code}`", True),
             ("Canal", channel_line(invite.channel), True),
@@ -806,6 +847,7 @@ async def on_member_ban(guild: discord.Guild, user: discord.User) -> None:
         "🔨 Membru banat",
         "Un membru a primit ban pe server.",
         color=color_red(),
+        channel_id=LEAVE_LOG_CHANNEL_ID,
         thumbnail_url=user.display_avatar.url,
         fields=[
             ("User", user_line(user), True),
@@ -825,6 +867,7 @@ async def on_member_unban(guild: discord.Guild, user: discord.User) -> None:
         "✅ Membru debanat",
         "Un membru a primit unban pe server.",
         color=color_green(),
+        channel_id=LEAVE_LOG_CHANNEL_ID,
         thumbnail_url=user.display_avatar.url,
         fields=[
             ("User", user_line(user), True),
@@ -968,8 +1011,8 @@ async def on_message_delete(message: discord.Message) -> None:
         except Exception:
             attachments = []
 
-    executor, reason = await audit_executor(message.guild, audit_name("message_delete"), target_id=message.author.id if message.author else None)
-    add_event("message_delete", f"Mesaj șters în #{getattr(message.channel, 'name', 'necunoscut')}", actor_id=executor.id if executor else None, target_id=message.author.id if message.author else None, channel_id=message.channel.id)
+    deleted_by = await message_delete_executor(message.guild, message.author.id if message.author else None, message.channel.id)
+    add_event("message_delete", f"Mesaj șters în #{getattr(message.channel, 'name', 'necunoscut')}", target_id=message.author.id if message.author else None, channel_id=message.channel.id)
     await send_log(
         "🗑️ Mesaj șters",
         "Un mesaj a fost șters.",
@@ -977,10 +1020,9 @@ async def on_message_delete(message: discord.Message) -> None:
         fields=[
             ("Autor mesaj", user_line(message.author), True),
             ("Canal", channel_line(message.channel), True),
-            ("Șters de", user_line(executor), True),
+            ("Șters de", deleted_by, True),
             ("Conținut", truncate(content, 1000), False),
             ("Atașamente", "\n".join(attachments) if attachments else "—", False),
-            ("Motiv audit", reason or "—", False),
         ],
     )
 
@@ -991,43 +1033,113 @@ async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent) -> None:
         return
     if payload.cached_message:
         return
-    row = get_saved_message(payload.message_id)
-    if not row:
+    guild = bot.get_guild(GUILD_ID)
+    if not guild:
         return
-    channel = bot.get_channel(payload.channel_id)
-    author = bot.get_user(row["author_id"]) if row["author_id"] else None
-    add_event("raw_message_delete", "Mesaj șters necache-uit.", target_id=row["author_id"], channel_id=payload.channel_id)
+    row = get_saved_message(payload.message_id)
+    author_id = row["author_id"] if row else None
+    channel = guild.get_channel_or_thread(payload.channel_id)
+    author = bot.get_user(author_id) if author_id else None
+    author_text = user_line(author) if author else (f"`{row['author_name']}` • `{author_id}`" if row else "Necunoscut")
+    deleted_by = await message_delete_executor(guild, author_id, payload.channel_id)
+    add_event("message_delete", "Mesaj vechi șters.", target_id=author_id, channel_id=payload.channel_id)
     await send_log(
         "🗑️ Mesaj șters",
-        "Un mesaj a fost șters. Informația a fost recuperată din baza de date.",
+        "Un mesaj mai vechi a fost șters.",
         color=color_orange(),
         fields=[
-            ("Autor", user_line(author), True),
+            ("Autor mesaj", author_text, True),
             ("Canal", channel_line(channel), True),
-            ("Conținut", truncate(row["content"], 1000), False),
+            ("Șters de", deleted_by, True),
+            ("Conținut", truncate(row["content"], 1000) if row else "Necunoscut: mesaj trimis înainte ca botul să îl poată salva.", False),
+            ("ID mesaj", f"`{payload.message_id}`", True),
         ],
     )
 
 
 @bot.event
-async def on_bulk_message_delete(messages: List[discord.Message]) -> None:
-    if not messages:
+async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent) -> None:
+    if payload.guild_id != GUILD_ID or not LOG_MESSAGE_DELETES:
         return
-    guild = messages[0].guild
-    if not guild or guild.id != GUILD_ID:
+    guild = bot.get_guild(GUILD_ID)
+    if not guild:
         return
-    channel = messages[0].channel
-    executor, reason = await audit_executor(guild, audit_name("message_bulk_delete"), target_id=channel.id if hasattr(channel, "id") else None)
-    add_event("bulk_message_delete", f"{len(messages)} mesaje șterse în #{getattr(channel, 'name', 'necunoscut')}", actor_id=executor.id if executor else None, channel_id=channel.id)
+    channel = guild.get_channel_or_thread(payload.channel_id)
+    lines = []
+    for message_id in sorted(payload.message_ids):
+        row = get_saved_message(message_id)
+        if row:
+            lines.append(f"**{row['author_name']}**: {truncate(row['content'], 150)}")
+    executor, reason = await audit_executor(guild, audit_name("message_bulk_delete"), target_id=payload.channel_id)
+    add_event("bulk_message_delete", f"{len(payload.message_ids)} mesaje șterse în #{getattr(channel, 'name', 'necunoscut')}", actor_id=executor.id if executor else None, channel_id=payload.channel_id)
     await send_log(
         "🧹 Mesaje șterse în masă",
-        f"Au fost șterse `{len(messages)}` mesaje.",
+        truncate(f"Au fost șterse `{len(payload.message_ids)}` mesaje.\n\n" + "\n".join(lines), 3500),
         color=color_red(),
         fields=[
             ("Canal", channel_line(channel), True),
             ("Executor", user_line(executor), True),
             ("Motiv audit", reason or "—", False),
         ],
+    )
+
+
+@bot.event
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent) -> None:
+    if payload.guild_id != GUILD_ID or str(payload.emoji) not in {"✅", "❌", "⚠️", "📌", "⭐"}:
+        return
+    guild = bot.get_guild(GUILD_ID)
+    member = guild.get_member(payload.user_id) if guild else None
+    if not guild or (member and member.bot):
+        return
+    add_event("reaction_remove", f"Reacție {payload.emoji} eliminată.", actor_id=payload.user_id, channel_id=payload.channel_id)
+    await send_log(
+        "➖ Reacție importantă eliminată",
+        "A fost eliminată o reacție urmărită.",
+        color=color_orange(),
+        fields=[
+            ("User", member_line(member) if member else f"`{payload.user_id}`", True),
+            ("Canal", channel_line(guild.get_channel_or_thread(payload.channel_id)), True),
+            ("Emoji", str(payload.emoji), True),
+            ("Mesaj", f"[Deschide mesajul](https://discord.com/channels/{GUILD_ID}/{payload.channel_id}/{payload.message_id})", True),
+        ],
+    )
+
+
+@bot.event
+async def on_automod_action(execution: discord.AutoModAction) -> None:
+    if execution.guild_id != GUILD_ID:
+        return
+    add_event("automod_action", "AutoMod a intervenit.", target_id=execution.user_id, channel_id=execution.channel_id)
+    await send_log(
+        "🤖 AutoMod",
+        "AutoMod a intervenit asupra unui mesaj.",
+        color=color_orange(),
+        fields=[
+            ("Membru", member_line(execution.member) if execution.member else f"`{execution.user_id}`", True),
+            ("Canal", channel_line(execution.channel), True),
+            ("Acțiune", f"`{execution.action.type.name}`", True),
+            ("Cuvânt detectat", execution.matched_keyword or "—", True),
+            ("Conținut", truncate(execution.content, 1000), False),
+        ],
+    )
+
+
+@bot.event
+async def on_guild_integrations_update(guild: discord.Guild) -> None:
+    if guild.id != GUILD_ID:
+        return
+    executor, reason = None, None
+    for name in ("bot_add", "integration_create", "integration_update", "integration_delete"):
+        executor, reason = await audit_executor(guild, audit_name(name), delay=0.5)
+        if executor:
+            break
+    add_event("integrations_update", "Integrări / boți modificați.", actor_id=executor.id if executor else None)
+    await send_log(
+        "🔌 Integrare modificată",
+        "Un bot sau o integrare a fost adăugată, modificată sau scoasă.",
+        color=color_purple(),
+        fields=[("Executor", user_line(executor), True), ("Motiv audit", reason or "—", False)],
     )
 
 
@@ -1264,7 +1376,7 @@ async def on_guild_emojis_update(guild: discord.Guild, before: List[discord.Emoj
     changed = [after_ids[eid] for eid in before_ids.keys() & after_ids.keys() if before_ids[eid].name != after_ids[eid].name]
     if not added and not removed and not changed:
         return
-    executor, reason = await audit_executor(guild, audit_name("emoji_update"), target_id=None)
+    executor, reason = await audit_executor(guild, audit_name("emoji_create" if added else "emoji_delete" if removed else "emoji_update"), target_id=None)
     fields = [
         ("Adăugate", "\n".join(f"{e} `{e.name}` • `{e.id}`" for e in added) or "—", False),
         ("Șterse", "\n".join(f"`{e.name}` • `{e.id}`" for e in removed) or "—", False),
@@ -1287,7 +1399,7 @@ async def on_guild_stickers_update(guild: discord.Guild, before: List[discord.Gu
     changed = [after_ids[sid] for sid in before_ids.keys() & after_ids.keys() if before_ids[sid].name != after_ids[sid].name]
     if not added and not removed and not changed:
         return
-    executor, reason = await audit_executor(guild, audit_name("sticker_update"), target_id=None)
+    executor, reason = await audit_executor(guild, audit_name("sticker_create" if added else "sticker_delete" if removed else "sticker_update"), target_id=None)
     fields = [
         ("Adăugate", "\n".join(f"`{s.name}` • `{s.id}`" for s in added) or "—", False),
         ("Șterse", "\n".join(f"`{s.name}` • `{s.id}`" for s in removed) or "—", False),
@@ -1350,7 +1462,7 @@ async def on_webhooks_update(channel: discord.abc.GuildChannel) -> None:
 @bot.event
 async def on_scheduled_event_create(event: discord.ScheduledEvent) -> None:
     if event.guild and event.guild.id == GUILD_ID:
-        executor, reason = await audit_executor(event.guild, audit_name("guild_scheduled_event_create"), target_id=event.id)
+        executor, reason = await audit_executor(event.guild, audit_name("scheduled_event_create"), target_id=event.id)
         add_event("scheduled_event_create", f"Eveniment creat: {event.name}", actor_id=executor.id if executor else None, target_id=event.id)
         await send_log("📅 Eveniment creat", "A fost creat un eveniment programat.", color=color_green(), fields=[("Eveniment", f"`{event.name}` • `{event.id}`", True), ("Începe", fmt_dt(event.start_time), True), ("Executor", user_line(executor), True), ("Motiv audit", reason or "—", False)])
 
@@ -1358,7 +1470,7 @@ async def on_scheduled_event_create(event: discord.ScheduledEvent) -> None:
 @bot.event
 async def on_scheduled_event_delete(event: discord.ScheduledEvent) -> None:
     if event.guild and event.guild.id == GUILD_ID:
-        executor, reason = await audit_executor(event.guild, audit_name("guild_scheduled_event_delete"), target_id=event.id)
+        executor, reason = await audit_executor(event.guild, audit_name("scheduled_event_delete"), target_id=event.id)
         add_event("scheduled_event_delete", f"Eveniment șters: {event.name}", actor_id=executor.id if executor else None, target_id=event.id)
         await send_log("📅 Eveniment șters", "Un eveniment programat a fost șters.", color=color_red(), fields=[("Eveniment", f"`{event.name}` • `{event.id}`", True), ("Executor", user_line(executor), True), ("Motiv audit", reason or "—", False)])
 
@@ -1381,7 +1493,7 @@ async def on_scheduled_event_update(before: discord.ScheduledEvent, after: disco
             fields.append((label, f"`{old_s}` → `{new_s}`", False))
     if not fields:
         return
-    executor, reason = await audit_executor(after.guild, audit_name("guild_scheduled_event_update"), target_id=after.id)
+    executor, reason = await audit_executor(after.guild, audit_name("scheduled_event_update"), target_id=after.id)
     fields.insert(0, ("Eveniment", f"`{after.name}` • `{after.id}`", True))
     fields.append(("Executor", user_line(executor), True))
     if reason:
@@ -1515,11 +1627,12 @@ async def logsearch(interaction: discord.Interaction, tip: str, limita: int = 10
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-def keep_only_join_leave() -> None:
-    """Mod redus: scoate celelalte evenimente și comenzile slash (la ele răspunde serviciul principal)."""
-    keep = {"on_ready", "on_member_join", "on_member_remove", "on_invite_create", "on_invite_delete"}
-    for name in [n for n in vars(bot) if n.startswith("on_") and n not in keep]:
-        delattr(bot, name)
+def apply_reduced_mode() -> None:
+    """Scoate comenzile slash (la ele răspunde serviciul principal) și, cu ONLY_JOIN_LEAVE, celelalte evenimente."""
+    if ONLY_JOIN_LEAVE:
+        keep = {"on_ready", "on_member_join", "on_member_remove", "on_invite_create", "on_invite_delete"}
+        for name in [n for n in vars(bot) if n.startswith("on_") and n not in keep]:
+            delattr(bot, name)
     bot.tree.clear_commands(guild=None)
 
     async def ignore_interaction_errors(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
@@ -1529,8 +1642,8 @@ def keep_only_join_leave() -> None:
     bot.tree.error(ignore_interaction_errors)
 
 
-if ONLY_JOIN_LEAVE:
-    keep_only_join_leave()
+if DISABLE_COMMANDS:
+    apply_reduced_mode()
 
 
 async def main() -> None:
