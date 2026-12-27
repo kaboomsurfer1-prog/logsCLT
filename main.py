@@ -64,6 +64,8 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 TARGET_GUILD = discord.Object(id=GUILD_ID)
 invite_cache: Dict[int, Dict[str, Dict[str, Any]]] = {}
 ready_once = False
+# Invitații șterse recent: cele cu număr limitat de folosiri dispar exact când sunt folosite
+deleted_invites: Dict[int, Dict[str, Tuple[Dict[str, Any], datetime]]] = {}
 
 
 def ensure_db_parent() -> None:
@@ -481,6 +483,31 @@ async def refresh_invites(guild: discord.Guild) -> Dict[str, Dict[str, Any]]:
         return invite_cache.get(guild.id, {})
 
 
+def find_exhausted_invite(guild_id: int, old: Dict[str, Dict[str, Any]], current: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Invitația dispărută la ultima folosire permisă (ex: 1/1). None dacă nu e sigur care a fost."""
+    recent = deleted_invites.get(guild_id, {})
+    for code in [c for c, (_, at) in recent.items() if (utcnow() - at).total_seconds() > 30]:
+        del recent[code]
+    gone = {code: data for code, data in old.items() if code not in current}
+    gone.update({code: data for code, (data, _) in recent.items() if code not in current})
+    candidates = [d for d in gone.values() if d.get("max_uses") and int(d.get("uses") or 0) + 1 >= int(d["max_uses"])]
+    if len(candidates) != 1:
+        return None
+    recent.pop(candidates[0]["code"], None)
+    return {**candidates[0], "uses": int(candidates[0]["max_uses"])}
+
+
+def fmt_seconds(seconds: Optional[int]) -> str:
+    if not seconds:
+        return "Niciodată"
+    parts = []
+    for size, label in ((86400, "zile"), (3600, "ore"), (60, "minute")):
+        value, seconds = divmod(seconds, size)
+        if value:
+            parts.append(f"{value} {label}")
+    return ", ".join(parts) or f"{seconds} secunde"
+
+
 async def detect_used_invite(guild: discord.Guild) -> Tuple[Optional[Dict[str, Any]], str]:
     old = invite_cache.get(guild.id, {})
     try:
@@ -507,6 +534,9 @@ async def detect_used_invite(guild: discord.Guild) -> Tuple[Optional[Dict[str, A
             if inv.code not in old and (inv.uses or 0) > 0:
                 used = invite_to_cache(inv)
                 break
+
+    if used is None:
+        used = find_exhausted_invite(guild.id, old, current)
 
     for inv in invites:
         save_invite(inv)
@@ -617,12 +647,13 @@ async def on_invite_create(invite: discord.Invite) -> None:
         "🔗 Invitație creată",
         "A fost creată o invitație nouă pe server.",
         color=color_blue(),
+        channel_id=JOIN_LOG_CHANNEL_ID,
         fields=[
             ("Cod", f"`{invite.code}`", True),
             ("Creată de", user_line(invite.inviter), True),
             ("Canal", channel_line(invite.channel), True),
             ("Folosiri", f"`{invite.uses or 0}` / `{invite.max_uses or '∞'}`", True),
-            ("Expiră după", f"`{invite.max_age or 'Niciodată'} secunde`", True),
+            ("Expiră după", f"`{fmt_seconds(invite.max_age)}`", True),
             ("Temporară", bool_ro(invite.temporary), True),
         ],
     )
@@ -634,6 +665,9 @@ async def on_invite_delete(invite: discord.Invite) -> None:
         return
     with db() as con:
         con.execute("UPDATE invites SET deleted_at = ? WHERE guild_id = ? AND code = ?", (iso(), invite.guild.id, invite.code))
+    cached = invite_cache.get(invite.guild.id, {}).get(invite.code)
+    if cached:
+        deleted_invites.setdefault(invite.guild.id, {})[invite.code] = (cached, utcnow())
     await refresh_invites(invite.guild)
     executor, reason = await audit_executor(invite.guild, audit_name("invite_delete"), target_id=None)
     add_event("invite_delete", f"Invitație ștearsă: {invite.code}", actor_id=executor.id if executor else None, channel_id=invite.channel.id if invite.channel else None)
