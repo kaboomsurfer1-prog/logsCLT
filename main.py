@@ -28,6 +28,11 @@ MAX_STORED_MESSAGES = int(os.getenv("MAX_STORED_MESSAGES", "50000"))
 LOG_MESSAGE_EDITS = os.getenv("LOG_MESSAGE_EDITS", "true").lower() in {"1", "true", "yes", "on"}
 LOG_MESSAGE_DELETES = os.getenv("LOG_MESSAGE_DELETES", "true").lower() in {"1", "true", "yes", "on"}
 LOG_VOICE = os.getenv("LOG_VOICE", "true").lower() in {"1", "true", "yes", "on"}
+# Mod redus: doar intrări și ieșiri, fiecare în canalul ei, fără comenzi slash.
+# Folosit de al doilea serviciu Railway (alt server, același token): GUILD_ID = noul server.
+ONLY_JOIN_LEAVE = os.getenv("ONLY_JOIN_LEAVE", "false").lower() in {"1", "true", "yes", "on"}
+JOIN_LOG_CHANNEL_ID = int(os.getenv("JOIN_LOG_CHANNEL_ID") or LOG_CHANNEL_ID)
+LEAVE_LOG_CHANNEL_ID = int(os.getenv("LEAVE_LOG_CHANNEL_ID") or LOG_CHANNEL_ID)
 LOG_ONLINE_READY = os.getenv("LOG_ONLINE_READY", "true").lower() in {"1", "true", "yes", "on"}
 
 TZ = ZoneInfo(TIMEZONE_NAME)
@@ -305,11 +310,11 @@ def add_event(event_type: str, description: str, *, actor_id: Optional[int] = No
         )
 
 
-async def get_log_channel() -> Optional[discord.TextChannel]:
-    channel = bot.get_channel(LOG_CHANNEL_ID)
+async def get_log_channel(channel_id: int = LOG_CHANNEL_ID) -> Optional[discord.TextChannel]:
+    channel = bot.get_channel(channel_id)
     if channel is None:
         try:
-            fetched = await bot.fetch_channel(LOG_CHANNEL_ID)
+            fetched = await bot.fetch_channel(channel_id)
             channel = fetched if isinstance(fetched, discord.TextChannel) else None
         except Exception as exc:
             logger.warning("Nu pot găsi canalul de log: %s", exc)
@@ -327,8 +332,11 @@ async def send_log(
     fields: Optional[List[Tuple[str, str, bool]]] = None,
     footer: Optional[str] = None,
     thumbnail_url: Optional[str] = None,
+    channel_id: Optional[int] = None,
 ) -> None:
-    channel = await get_log_channel()
+    if ONLY_JOIN_LEAVE and channel_id is None:
+        return
+    channel = await get_log_channel(channel_id or LOG_CHANNEL_ID)
     if not channel:
         return
 
@@ -347,7 +355,7 @@ async def send_log(
     try:
         await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     except discord.Forbidden:
-        logger.warning("Nu am permisiune să trimit loguri în canalul %s", LOG_CHANNEL_ID)
+        logger.warning("Nu am permisiune să trimit loguri în canalul %s", channel.id)
     except Exception as exc:
         logger.exception("Eroare la trimitere log: %s", exc)
 
@@ -546,6 +554,22 @@ def audit_name(action_name: str) -> Optional[discord.AuditLogAction]:
     return getattr(discord.AuditLogAction, action_name, None)
 
 
+def log_readiness(guild: discord.Guild) -> None:
+    """Scrie în consolă ce lipsește pentru logurile de intrări / ieșiri."""
+    me = guild.me
+    missing = [p for p in ("manage_guild", "view_audit_log") if not getattr(me.guild_permissions, p)]
+    logger.info("[%s] Permisiuni server lipsă: %s", guild.name, ", ".join(missing) or "niciuna")
+    for label, cid in (("intrări", JOIN_LOG_CHANNEL_ID), ("ieșiri", LEAVE_LOG_CHANNEL_ID)):
+        ch = guild.get_channel(cid)
+        if ch is None:
+            logger.warning("[%s] Canal %s: %s nu există sau nu este vizibil", guild.name, label, cid)
+            continue
+        perms = ch.permissions_for(me)
+        lipsa = [p for p in ("view_channel", "send_messages", "embed_links") if not getattr(perms, p)]
+        logger.info("[%s] Canal %s: #%s (%s), permisiuni lipsă: %s", guild.name, label, ch.name, cid, ", ".join(lipsa) or "niciuna")
+    logger.info("[%s] Canale text: %s", guild.name, " | ".join(f"{c.name}={c.id}" for c in guild.text_channels))
+
+
 @bot.event
 async def on_ready() -> None:
     global ready_once
@@ -556,6 +580,9 @@ async def on_ready() -> None:
 
     if guild:
         await refresh_invites(guild)
+        if ONLY_JOIN_LEAVE:
+            log_readiness(guild)
+            return
         try:
             bot.tree.copy_global_to(guild=TARGET_GUILD)
             synced = await bot.tree.sync(guild=TARGET_GUILD)
@@ -675,6 +702,7 @@ async def on_member_join(member: discord.Member) -> None:
         "📥 Membru nou intrat",
         f"{member.mention} a intrat pe server.",
         color=color_green(),
+        channel_id=JOIN_LOG_CHANNEL_ID,
         thumbnail_url=member.display_avatar.url,
         fields=[
             ("Membru", member_line(member), True),
@@ -702,6 +730,9 @@ async def on_member_remove(member: discord.Member) -> None:
     with db() as con:
         row = con.execute("SELECT * FROM latest_join WHERE guild_id = ? AND user_id = ?", (member.guild.id, member.id)).fetchone()
 
+    # Membrii intrați înaintea botului nu sunt în baza de date: folosim data de la Discord
+    joined_iso = row["joined_at"] if row else (iso(member.joined_at) if member.joined_at else None)
+
     invite_info = "Necunoscut"
     if row:
         inviter_id = row["inviter_id"]
@@ -718,11 +749,12 @@ async def on_member_remove(member: discord.Member) -> None:
         event_title,
         f"`{member}` nu mai este pe server.",
         color=event_color,
+        channel_id=LEAVE_LOG_CHANNEL_ID,
         thumbnail_url=member.display_avatar.url,
         fields=[
             ("Membru", f"`{member}` • `{member.id}`", True),
-            ("Intrat pe server", fmt_iso(row["joined_at"] if row else None), True),
-            ("Timp pe server", fmt_delta(row["joined_at"] if row else None), True),
+            ("Intrat pe server", fmt_iso(joined_iso), True),
+            ("Timp pe server", fmt_delta(joined_iso), True),
             ("Invitație folosită", invite_info, False),
             ("Executor", user_line(executor), True),
             ("Motiv audit", reason or "—", False),
@@ -1447,6 +1479,24 @@ async def logsearch(interaction: discord.Interaction, tip: str, limita: int = 10
         lines.append(f"`{fmt_iso(r['created_at'])}` • {truncate(r['description'], 120)}")
     embed = discord.Embed(title=f"🔍 Log search: {tip}", description="\n".join(lines), color=color_gray(), timestamp=utcnow())
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def keep_only_join_leave() -> None:
+    """Mod redus: scoate celelalte evenimente și comenzile slash (la ele răspunde serviciul principal)."""
+    keep = {"on_ready", "on_member_join", "on_member_remove", "on_invite_create", "on_invite_delete"}
+    for name in [n for n in vars(bot) if n.startswith("on_") and n not in keep]:
+        delattr(bot, name)
+    bot.tree.clear_commands(guild=None)
+
+    async def ignore_interaction_errors(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+        if not isinstance(error, app_commands.CommandNotFound):
+            logger.error("Eroare comandă: %s", error)
+
+    bot.tree.error(ignore_interaction_errors)
+
+
+if ONLY_JOIN_LEAVE:
+    keep_only_join_leave()
 
 
 async def main() -> None:
